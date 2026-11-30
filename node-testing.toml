@@ -2,6 +2,7 @@
 name = "yolov5"
 architecture = "yolov5"
 model_variant = "n"
+night_variants = ["n", "s", "m", "l", "x", "n6", "s6", "m6", "l6", "x6"]
 model_format = "yolov5_pytorch"
 needs_gpu = true
 finish_timeout = 3600
@@ -38,6 +39,7 @@ fscore_floor = 0.5
 max_f1_drop = 0.03
 
 [datasets.hyperparameters]
+epochs = 50
 resolution = 640
 
 # Red and blue triangles: an RGB/BGR swap flips every box. One of the 15 test boxes is worth ~0.07 F1.
