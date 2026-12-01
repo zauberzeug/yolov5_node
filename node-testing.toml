@@ -1,7 +1,7 @@
 # Describes this node to the end-to-end round trip: images, builds, model formats and the data it trains on.
 name = "yolov5"
 architecture = "yolov5"
-model_variant = "n"
+model_variant = "s"
 night_variants = ["n", "s", "m", "l", "x", "n6", "s6", "m6", "l6", "x6"]
 model_format = "yolov5_pytorch"
 needs_gpu = true
