@@ -2,11 +2,16 @@ name: Run Tests
 
 on: [push]
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
     runs-on: [self-hosted, gpu]
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: checkout | cleanup
         run: |
           docker stop yolov5_trainer_node_github_action || echo "Nothing to do. No container running."
@@ -49,7 +54,9 @@ jobs:
   pytest_detector_cpu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: build
         run: |
           cd detector_cpu
