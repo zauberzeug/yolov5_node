@@ -30,12 +30,7 @@ def test_letterbox_rect(h: int, w: int, rect: tuple[int, int, int, int]) -> None
 
 @pytest.fixture(scope='module')
 def letterbox() -> Iterator[GpuLetterbox]:
-    try:
-        cuda.init()
-    except cuda.Error:
-        pytest.skip('no CUDA driver')
-    if cuda.Device.count() == 0:
-        pytest.skip('no CUDA device')
+    cuda.init()
     context = cuda.Device(0).make_context()
     try:
         yield GpuLetterbox()

@@ -138,8 +138,8 @@ trainer suite additionally generates and deletes a project in the loop from its 
 fixtures, so it cannot run offline. **CI is therefore the only real check of the trainer code** —
 `.github/workflows/pytest.yml` builds the trainer image on a self-hosted GPU runner and runs
 `pytest -vv` inside it against a live loop, `build.yml` compiles the TensorRT detector and runs
-`detector/tests` on that runner's GPU; those tests skip without a CUDA device, so a local run proves
-nothing either. When asked, report the CI result rather than claiming the trainer or the detector was
+`detector/tests` on that runner's GPU. Those tests need a container with the GPU mapped in; without
+one they fail at import, the `batch_evaluate` test included, since `yolov5_detector` imports pycuda. When asked, report the CI result rather than claiming the trainer or the detector was
 verified locally.
 
 There is no `.pre-commit-config.yaml` here. Lint per sub-project, where the ruff config lives:
