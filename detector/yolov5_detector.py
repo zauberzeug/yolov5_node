@@ -104,16 +104,14 @@ class Yolov5Detector(DetectorLogic):
     @override
     def batch_evaluate(self, images: list[np.ndarray]) -> ImagesMetadata:
         if len(images) == 0:
-            return ImagesMetadata([])
-
-        shape = images[0].shape
+            return ImagesMetadata(items=[])
 
         try:
             t = time.time()
             results, total_ms = self.yolov5.infer_batch(images)
 
-            detections = [to_image_metadata(result, self.model_info, shape[0], shape[1])
-                          for result in results]
+            detections = [to_image_metadata(result, self.model_info, image.shape[0], image.shape[1])
+                          for result, image in zip(results, images, strict=True)]
 
             _LOG.debug('batch infer took %f s, overall %f s', total_ms, time.time() - t)
             return ImagesMetadata(items=detections)
