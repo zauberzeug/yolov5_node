@@ -21,13 +21,13 @@ from pycuda.compiler import SourceModule  # type: ignore # pylint: disable=impor
 
 LEN_ALL_RESULT = 38001
 LEN_ONE_RESULT = 38
-RGB_CHANNELS = 3
+CHANNELS = 3
 
-_PREPROCESS_KERNEL_SRC = '''
-__global__ void letterbox_resize_hwc_to_nchw(
+_LETTERBOX_KERNEL_SRC = '''
+__global__ void letterbox(
     const unsigned char *src, float *dst,
     int src_h, int src_w, int dst_h, int dst_w,
-    int tx1, int ty1, int tw, int th)
+    int tx, int ty, int tw, int th)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -36,7 +36,7 @@ __global__ void letterbox_resize_hwc_to_nchw(
     int plane = dst_h * dst_w;
     int dst_offset = y * dst_w + x;
 
-    if (x < tx1 || x >= tx1 + tw || y < ty1 || y >= ty1 + th) {
+    if (x < tx || x >= tx + tw || y < ty || y >= ty + th) {
         float pad = 128.0f / 255.0f;
         dst[dst_offset] = pad;
         dst[plane + dst_offset] = pad;
@@ -46,14 +46,15 @@ __global__ void letterbox_resize_hwc_to_nchw(
 
     float scale_x = (float)src_w / (float)tw;
     float scale_y = (float)src_h / (float)th;
-    // Widen triangle support to the downscale ratio for anti-aliased bilinear resampling.
+    // Follows Pillow's BILINEAR resize, which the detector used before: the triangle widens to the
+    // downscale ratio. Plain 2x2 bilinear would alias and change detections.
     float support_x = fmaxf(1.0f, scale_x);
     float support_y = fmaxf(1.0f, scale_y);
     float inv_sup_x = 1.0f / support_x;
     float inv_sup_y = 1.0f / support_y;
 
-    float cx = ((float)(x - tx1) + 0.5f) * scale_x;
-    float cy = ((float)(y - ty1) + 0.5f) * scale_y;
+    float cx = ((float)(x - tx) + 0.5f) * scale_x;
+    float cy = ((float)(y - ty) + 0.5f) * scale_y;
 
     int x_min = max(0, (int)floorf(cx - support_x));
     int x_max = min(src_w - 1, (int)ceilf(cx + support_x) - 1);
@@ -91,11 +92,72 @@ __global__ void letterbox_resize_hwc_to_nchw(
 '''
 
 
+def letterbox_rect(h: int, w: int, input_h: int, input_w: int) -> tuple[int, int, int, int]:
+    """Place an `h` x `w` image in the model input: scaled to fit, centred, as `(tx, ty, tw, th)`."""
+    r_w = input_w / w
+    r_h = input_h / h
+    if r_h > r_w:
+        th = max(1, int(r_w * h))
+        return 0, (input_h - th) // 2, input_w, th
+    tw = max(1, int(r_h * w))
+    return (input_w - tw) // 2, 0, tw, input_h
+
+
+class DeviceImageBuffer:
+    """Raw images on the GPU, in memory that grows to the largest image but never shrinks.
+
+    Freeing device memory synchronises the device, so reallocating on every change of resolution would stall the
+    other inference slots.
+    """
+
+    def __init__(self) -> None:
+        self._array: gpuarray.GPUArray | None = None
+
+    def upload(self, image: np.ndarray, stream: cuda.Stream) -> cuda.DeviceAllocation:
+        """Enqueue a copy of the C-contiguous `image` on `stream` and return where it lands."""
+        if self._array is None or self._array.nbytes < image.nbytes:
+            self._array = gpuarray.empty(image.nbytes, dtype=np.uint8)
+        cuda.memcpy_htod_async(self._array.gpudata, image, stream)
+        return self._array.gpudata
+
+
+class GpuLetterbox:
+    """Letterboxes HWC uint8 images into the model's input, a normalized NCHW float tensor.
+
+    Matches Pillow's BILINEAR resize and a padding of 128 to within about 1/255. Compiling and calling it need an
+    active CUDA context.
+    """
+
+    def __init__(self) -> None:
+        self._kernel = SourceModule(_LETTERBOX_KERNEL_SRC).get_function('letterbox')
+
+    def __call__(self, image: np.ndarray, buffer: DeviceImageBuffer, dst: gpuarray.GPUArray,
+                 stream: cuda.Stream) -> None:
+        """Letterbox `image` into `dst`, enqueued on `stream`; `buffer` holds the uploaded image."""
+        if image.dtype != np.uint8:
+            raise TypeError(f'expected a uint8 image, got {image.dtype}')
+        if image.shape[2:] != (CHANNELS,):
+            raise ValueError(f'expected an image of shape (h, w, {CHANNELS}), got {image.shape}')
+        assert dst.dtype == np.float32
+        image = np.ascontiguousarray(image)
+        h, w, _ = image.shape
+        input_h, input_w = dst.shape[-2:]
+        tx, ty, tw, th = letterbox_rect(h, w, input_h, input_w)
+        self._kernel(
+            buffer.upload(image, stream),
+            dst.gpudata,
+            np.int32(h), np.int32(w),
+            np.int32(input_h), np.int32(input_w),
+            np.int32(tx), np.int32(ty), np.int32(tw), np.int32(th),
+            block=(16, 16, 1), grid=((input_w + 15) // 16, (input_h + 15) // 16), stream=stream,
+        )
+
+
 @dataclass(slots=True, kw_only=True)
 class InferenceSlot:
     stream: cuda.Stream
     context: trt.tensorrt.IExecutionContext
-    device_preprocess_input: gpuarray.GPUArray
+    device_image: DeviceImageBuffer
     device_inference_input: gpuarray.GPUArray
     device_inference_output: gpuarray.GPUArray
     host_output: np.ndarray
@@ -151,7 +213,7 @@ class YoLov5TRT:
         batch_size = self.input_binding.shape[0]
         assert batch_size == 1
 
-        self._preprocess_kernel: tuple[SourceModule, cuda.Function] | None = None
+        self._letterbox = GpuLetterbox()
 
         self.inference_slots: list[InferenceSlot] = []
 
@@ -205,8 +267,6 @@ class YoLov5TRT:
         return self.input_binding.shape[-2]
 
     def _create_inference_slot(self) -> InferenceSlot:
-        input_img_shape = [self.input_h, self.input_w, 3]
-        device_preprocess_input = gpuarray.empty(shape=input_img_shape, dtype=np.uint8)
         device_inference_input = gpuarray.empty(shape=self.input_binding.shape, dtype=self.input_binding.dtype)
         device_inference_output = gpuarray.empty(shape=self.output_binding.shape, dtype=self.output_binding.dtype)
         host_output = cuda.pagelocked_empty(self.output_binding.shape, self.output_binding.dtype)
@@ -214,56 +274,15 @@ class YoLov5TRT:
         return InferenceSlot(
             stream=cuda.Stream(),
             context=self.engine.create_execution_context(),
-            device_preprocess_input=device_preprocess_input,
+            device_image=DeviceImageBuffer(),
             device_inference_input=device_inference_input,
             device_inference_output=device_inference_output,
             host_output=host_output,
         )
 
     def _preprocess_image(self, image_raw: np.ndarray, slot: InferenceSlot) -> None:
-        """Upload raw HWC uint8 image and run fused GPU letterbox resize, pad, normalize, and HWC-to-NCHW."""
-        image = np.ascontiguousarray(image_raw, dtype=np.uint8)
-        h, w, c = image.shape
-        assert c == RGB_CHANNELS, f'expected 3-channel image, got shape {image.shape}'
-
-        r_w = self.input_w / w
-        r_h = self.input_h / h
-        if r_h > r_w:
-            tw = self.input_w
-            th = max(1, int(r_w * h))
-            tx1 = 0
-            ty1 = int((self.input_h - th) / 2)
-        else:
-            tw = max(1, int(r_h * w))
-            th = self.input_h
-            tx1 = int((self.input_w - tw) / 2)
-            ty1 = 0
-
-        if slot.device_preprocess_input.shape != image.shape:
-            slot.device_preprocess_input = gpuarray.empty(shape=image.shape, dtype=np.uint8)
-        slot.device_preprocess_input.set_async(image, stream=slot.stream)
-        assert slot.device_preprocess_input.dtype == np.uint8
-        assert slot.device_inference_input.dtype == np.float32
-        self._letterbox_resize_to_nchw(slot, (tx1, ty1, tw, th))
-
-    def _letterbox_resize_to_nchw(self, slot: InferenceSlot, target_rect: tuple[int, int, int, int]) -> None:
-        if self._preprocess_kernel is None:
-            module = SourceModule(_PREPROCESS_KERNEL_SRC)
-            self._preprocess_kernel = (module, module.get_function('letterbox_resize_hwc_to_nchw'))  # type: ignore
-        _, kernel = self._preprocess_kernel
-
-        src_h, src_w, _ = slot.device_preprocess_input.shape
-        tx1, ty1, tw, th = target_rect
-        block = (16, 16, 1)
-        grid = ((self.input_w + 15) // 16, (self.input_h + 15) // 16)
-        kernel(
-            slot.device_preprocess_input.gpudata,
-            slot.device_inference_input.gpudata,
-            np.int32(src_h), np.int32(src_w),
-            np.int32(self.input_h), np.int32(self.input_w),
-            np.int32(tx1), np.int32(ty1), np.int32(tw), np.int32(th),
-            block=block, grid=grid, stream=slot.stream,
-        )
+        """Letterbox the image into `slot.device_inference_input` as normalized NCHW float, enqueued on `slot.stream`."""
+        self._letterbox(image_raw, slot.device_image, slot.device_inference_input, slot.stream)
 
     def _dispatch_gpu_inference(self, inference_slot: InferenceSlot):
         # Run inference.
@@ -390,22 +409,13 @@ class YoLov5TRT:
         return:
             y:          A boxes numpy, each row is a box [x1, y1, x2, y2]
         """
+        # `letterbox_rect` places the image in the model input; this undoes that placement.
+        tx, ty, tw, th = letterbox_rect(origin_h, origin_w, self.input_h, self.input_w)
         y = np.zeros_like(x)
-        r_w = self.input_w / origin_w
-        r_h = self.input_h / origin_h
-        if r_h > r_w:
-            y[:, 0] = x[:, 0] - x[:, 2] / 2
-            y[:, 2] = x[:, 0] + x[:, 2] / 2
-            y[:, 1] = x[:, 1] - x[:, 3] / 2 - (self.input_h - r_w * origin_h) / 2
-            y[:, 3] = x[:, 1] + x[:, 3] / 2 - (self.input_h - r_w * origin_h) / 2
-            y /= r_w
-        else:
-            y[:, 0] = x[:, 0] - x[:, 2] / 2 - (self.input_w - r_h * origin_w) / 2
-            y[:, 2] = x[:, 0] + x[:, 2] / 2 - (self.input_w - r_h * origin_w) / 2
-            y[:, 1] = x[:, 1] - x[:, 3] / 2
-            y[:, 3] = x[:, 1] + x[:, 3] / 2
-            y /= r_h
-
+        y[:, 0] = (x[:, 0] - x[:, 2] / 2 - tx) * origin_w / tw
+        y[:, 2] = (x[:, 0] + x[:, 2] / 2 - tx) * origin_w / tw
+        y[:, 1] = (x[:, 1] - x[:, 3] / 2 - ty) * origin_h / th
+        y[:, 3] = (x[:, 1] + x[:, 3] / 2 - ty) * origin_h / th
         return y
 
     def _post_process(self, output_tensor: np.ndarray, origin_h: int, origin_w: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

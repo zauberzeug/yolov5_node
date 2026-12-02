@@ -137,8 +137,10 @@ trainer and detector lines in it are commented out because they need a GPU and a
 trainer suite additionally generates and deletes a project in the loop from its `conftest.py`
 fixtures, so it cannot run offline. **CI is therefore the only real check of the trainer code** —
 `.github/workflows/pytest.yml` builds the trainer image on a self-hosted GPU runner and runs
-`pytest -vv` inside it against a live loop, `build.yml` compiles the TensorRT detector. When asked,
-report the CI result rather than claiming the trainer was verified locally.
+`pytest -vv` inside it against a live loop, `build.yml` compiles the TensorRT detector and runs
+`detector/tests` on that runner's GPU; those tests skip without a CUDA device, so a local run proves
+nothing either. When asked, report the CI result rather than claiming the trainer or the detector was
+verified locally.
 
 There is no `.pre-commit-config.yaml` here. Lint per sub-project, where the ruff config lives:
 
