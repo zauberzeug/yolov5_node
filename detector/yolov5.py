@@ -13,7 +13,6 @@ import numpy as np
 import pycuda.driver as cuda  # type: ignore # pylint: disable=import-error
 import tensorrt as trt  # type: ignore # pylint: disable=import-error
 from learning_loop_node.detector.postprocess import Prediction, bbox_iou
-from PIL import Image
 from pycuda import gpuarray  # type: ignore # pylint: disable=import-error
 from pycuda._driver import (  # type: ignore # pylint: disable=import-error, no-name-in-module
     Error as CudaError,
@@ -22,6 +21,74 @@ from pycuda.compiler import SourceModule  # type: ignore # pylint: disable=impor
 
 LEN_ALL_RESULT = 38001
 LEN_ONE_RESULT = 38
+RGB_CHANNELS = 3
+
+_PREPROCESS_KERNEL_SRC = '''
+__global__ void letterbox_resize_hwc_to_nchw(
+    const unsigned char *src, float *dst,
+    int src_h, int src_w, int dst_h, int dst_w,
+    int tx1, int ty1, int tw, int th)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dst_w || y >= dst_h) return;
+
+    int plane = dst_h * dst_w;
+    int dst_offset = y * dst_w + x;
+
+    if (x < tx1 || x >= tx1 + tw || y < ty1 || y >= ty1 + th) {
+        float pad = 128.0f / 255.0f;
+        dst[dst_offset] = pad;
+        dst[plane + dst_offset] = pad;
+        dst[2 * plane + dst_offset] = pad;
+        return;
+    }
+
+    float scale_x = (float)src_w / (float)tw;
+    float scale_y = (float)src_h / (float)th;
+    // Widen triangle support to the downscale ratio for anti-aliased bilinear resampling.
+    float support_x = fmaxf(1.0f, scale_x);
+    float support_y = fmaxf(1.0f, scale_y);
+    float inv_sup_x = 1.0f / support_x;
+    float inv_sup_y = 1.0f / support_y;
+
+    float cx = ((float)(x - tx1) + 0.5f) * scale_x;
+    float cy = ((float)(y - ty1) + 0.5f) * scale_y;
+
+    int x_min = max(0, (int)floorf(cx - support_x));
+    int x_max = min(src_w - 1, (int)ceilf(cx + support_x) - 1);
+    int y_min = max(0, (int)floorf(cy - support_y));
+    int y_max = min(src_h - 1, (int)ceilf(cy + support_y) - 1);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float w_sum = 0.0f;
+
+    for (int sy = y_min; sy <= y_max; ++sy) {
+        float dy = fabsf(((float)sy + 0.5f - cy) * inv_sup_y);
+        float wy = fmaxf(0.0f, 1.0f - dy);
+        if (wy <= 0.0f) continue;
+        int row_off = sy * src_w;
+        for (int sx = x_min; sx <= x_max; ++sx) {
+            float dx = fabsf(((float)sx + 0.5f - cx) * inv_sup_x);
+            float wx = fmaxf(0.0f, 1.0f - dx);
+            float w = wx * wy;
+            if (w <= 0.0f) continue;
+            int idx = (row_off + sx) * 3;
+            acc0 += w * (float)src[idx];
+            acc1 += w * (float)src[idx + 1];
+            acc2 += w * (float)src[idx + 2];
+            w_sum += w;
+        }
+    }
+
+    float inv = w_sum > 0.0f ? (1.0f / (w_sum * 255.0f)) : 0.0f;
+    dst[dst_offset] = acc0 * inv;
+    dst[plane + dst_offset] = acc1 * inv;
+    dst[2 * plane + dst_offset] = acc2 * inv;
+}
+'''
 
 
 @dataclass(slots=True, kw_only=True)
@@ -84,7 +151,7 @@ class YoLov5TRT:
         batch_size = self.input_binding.shape[0]
         assert batch_size == 1
 
-        self.hwc_uint8_to_nchw_float_kernel: None | SourceModule = None
+        self._preprocess_kernel: tuple[SourceModule, cuda.Function] | None = None
 
         self.inference_slots: list[InferenceSlot] = []
 
@@ -153,86 +220,50 @@ class YoLov5TRT:
             host_output=host_output,
         )
 
-    def _convert_hwc_uint8_to_nchw_float(
-            self, src: gpuarray.GPUArray, dst: gpuarray.GPUArray, stream: cuda.Stream) -> None:
-        """Convert image from HWC uint8 [0,255] to NCHW float32 [0.0,1.0]"""
-
-        # Lazily compile cuda kernel:
-        if self.hwc_uint8_to_nchw_float_kernel is None:
-            self.hwc_uint8_to_nchw_float_kernel = SourceModule("""
-            __global__ void hwc_to_nchw(unsigned char *src, float *dst,
-                                        int H, int W, int C)
-            {
-                int h = blockIdx.y * blockDim.y + threadIdx.y;
-                int w = blockIdx.x * blockDim.x + threadIdx.x;
-                if (h < H && w < W)
-                {
-                    for(int c = 0; c < C; ++c)
-                    {
-                        int src_idx = h*W*C + w*C + c;     // NHWC
-                        int dst_idx = c*H*W + h*W + w;     // NCHW
-                        dst[dst_idx] = float(src[src_idx]) / 255.0; // uint8 -> float conversion
-                    }
-                }
-            }
-            """)
-
-        H, W, C = src.shape
-        func = self.hwc_uint8_to_nchw_float_kernel.get_function("hwc_to_nchw")  # type: ignore
-
-        block = (16, 16, 1)
-        grid = ((W + 15)//16, (H + 15)//16)
-
-        func(
-            src.gpudata,
-            dst.gpudata,
-            np.int32(H), np.int32(W), np.int32(C),
-            block=block, grid=grid, stream=stream
-        )
-
     def _preprocess_image(self, image_raw: np.ndarray, slot: InferenceSlot) -> None:
-        """Resize and pad it to target size, normalize to [0,1], transform to NCHW format.
+        """Upload raw HWC uint8 image and run fused GPU letterbox resize, pad, normalize, and HWC-to-NCHW."""
+        image = np.ascontiguousarray(image_raw, dtype=np.uint8)
+        h, w, c = image.shape
+        assert c == RGB_CHANNELS, f'expected 3-channel image, got shape {image.shape}'
 
-        param image_raw: A raw image ndarray, shape is [H,W,3]
-        param slot: An InferenceSlot object whose device_input will be updated
-        """
-        h, w, _ = image_raw.shape
-        # Calculate widht and height and paddings
         r_w = self.input_w / w
         r_h = self.input_h / h
         if r_h > r_w:
             tw = self.input_w
-            th = int(r_w * h)
-            tx1 = tx2 = 0
+            th = max(1, int(r_w * h))
+            tx1 = 0
             ty1 = int((self.input_h - th) / 2)
-            ty2 = self.input_h - th - ty1
         else:
-            tw = int(r_h * w)
+            tw = max(1, int(r_h * w))
             th = self.input_h
             tx1 = int((self.input_w - tw) / 2)
-            tx2 = self.input_w - tw - tx1
-            ty1 = ty2 = 0
-        # Resize the image with long side while maintaining ratio
-        if tw == w and th == h:
-            image = image_raw
-        else:
-            pil_image = Image.fromarray(image_raw)
-            pil_image = pil_image.resize((tw, th), Image.Resampling.BILINEAR)
-            image = np.array(pil_image)
-        # Pad with (128, 128, 128)
-        if tx1 != 0 or tx2 != 0 or ty1 != 0 or ty2 != 0:
-            image = np.pad(
-                image,
-                ((ty1, ty2), (tx1, tx2), (0, 0)),
-                mode='constant',
-                constant_values=128
-            )
+            ty1 = 0
+
+        if slot.device_preprocess_input.shape != image.shape:
+            slot.device_preprocess_input = gpuarray.empty(shape=image.shape, dtype=np.uint8)
         slot.device_preprocess_input.set_async(image, stream=slot.stream)
-        assert image.shape == slot.device_preprocess_input.shape, f'{image.shape}'
         assert slot.device_preprocess_input.dtype == np.uint8
         assert slot.device_inference_input.dtype == np.float32
-        self._convert_hwc_uint8_to_nchw_float(slot.device_preprocess_input,
-                                              slot.device_inference_input, stream=slot.stream)
+        self._letterbox_resize_to_nchw(slot, (tx1, ty1, tw, th))
+
+    def _letterbox_resize_to_nchw(self, slot: InferenceSlot, target_rect: tuple[int, int, int, int]) -> None:
+        if self._preprocess_kernel is None:
+            module = SourceModule(_PREPROCESS_KERNEL_SRC)
+            self._preprocess_kernel = (module, module.get_function('letterbox_resize_hwc_to_nchw'))  # type: ignore
+        _, kernel = self._preprocess_kernel
+
+        src_h, src_w, _ = slot.device_preprocess_input.shape
+        tx1, ty1, tw, th = target_rect
+        block = (16, 16, 1)
+        grid = ((self.input_w + 15) // 16, (self.input_h + 15) // 16)
+        kernel(
+            slot.device_preprocess_input.gpudata,
+            slot.device_inference_input.gpudata,
+            np.int32(src_h), np.int32(src_w),
+            np.int32(self.input_h), np.int32(self.input_w),
+            np.int32(tx1), np.int32(ty1), np.int32(tw), np.int32(th),
+            block=block, grid=grid, stream=slot.stream,
+        )
 
     def _dispatch_gpu_inference(self, inference_slot: InferenceSlot):
         # Run inference.
