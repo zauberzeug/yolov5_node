@@ -124,7 +124,7 @@ Each of these is also a command line flag — `--weight-type`, `--iou-threshold`
 `--builder-optimization-level`; run the node with `--help` to see them. `NODE_HOST` and `NODE_PORT`
 set the interface and port the node binds to inside the container.
 
-Higher `BUILDER_OPTIMIZATION_LEVEL` values let the TensorRT builder benchmark more kernel tactics, which can yield faster inference at the cost of a longer engine build (the timing cache described below keeps later builds fast). The default of 3 is TensorRT's own: above it, the builder may pick tactics that compute wrong results without any error, depending on the GPU and the resolution. The level only applies while an engine is built, so changing it takes effect for the next model that has no engine yet — delete `model.engine` in the model folder to rebuild an existing one.
+Higher `BUILDER_OPTIMIZATION_LEVEL` values let the TensorRT builder benchmark more kernel tactics, which can yield faster inference at the cost of a longer engine build (the timing cache described below keeps later builds fast). The default of 3 is TensorRT's own. The level only applies while an engine is built, so changing it takes effect for the next model that has no engine yet — delete `model.engine` in the model folder to rebuild an existing one.
 
 Local builds can be run with `./docker.sh run` (or `./docker.sh r`).
 
