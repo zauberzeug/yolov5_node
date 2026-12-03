@@ -2,13 +2,18 @@ name: Build
 
 on: [push]
 
+permissions:
+  contents: read
+
 jobs:
   detector_tensorrtx:
     runs-on: [self-hosted, gpu, X64]
     env:
       IMAGE: zauberzeug/yolov5-detector:ci-${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: build image
         run: |
           docker build detector/ \
