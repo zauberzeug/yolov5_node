@@ -118,13 +118,13 @@ Besides, the following parameters may be set:
 | WEIGHT_TYPE                 | Data type to convert weights to           | String [FP32, FP16, INT8] | FP16    | No                             |
 | IOU_THRESHOLD               | IoU threshold for NMS                     | Float                     | 0.45    | No                             |
 | CONF_THRESHOLD              | Minimum confidence of a detection, overriding the one the model was trained with (0.2 for a model without one) | Float | unset | No |
-| BUILDER_OPTIMIZATION_LEVEL  | TensorRT builder optimization level       | Integer [0-5]             | 4       | No                             |
+| BUILDER_OPTIMIZATION_LEVEL  | TensorRT builder optimization level       | Integer [0-5]             | 3       | No                             |
 
 Each of these is also a command line flag — `--weight-type`, `--iou-threshold`, `--conf-threshold`,
 `--builder-optimization-level`; run the node with `--help` to see them. `NODE_HOST` and `NODE_PORT`
 set the interface and port the node binds to inside the container.
 
-Higher `BUILDER_OPTIMIZATION_LEVEL` values let the TensorRT builder benchmark more kernel tactics, which can yield faster inference at the cost of a longer engine build (the timing cache described below keeps later builds fast). The level only applies while an engine is built, so changing it takes effect for the next model that has no engine yet — delete `model.engine` in the model folder to rebuild an existing one.
+Higher `BUILDER_OPTIMIZATION_LEVEL` values let the TensorRT builder benchmark more kernel tactics, which can yield faster inference at the cost of a longer engine build (the timing cache described below keeps later builds fast). The default of 3 is TensorRT's own: above it, the builder may pick tactics that compute wrong results without any error, depending on the GPU and the resolution. The level only applies while an engine is built, so changing it takes effect for the next model that has no engine yet — delete `model.engine` in the model folder to rebuild an existing one.
 
 Local builds can be run with `./docker.sh run` (or `./docker.sh r`).
 
