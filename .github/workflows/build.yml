@@ -25,7 +25,7 @@ jobs:
                   -DCMAKE_CXX_FLAGS="-Wno-deprecated-declarations" .. &&
             make -j$(nproc)'
       - name: test letterbox
-        run: docker run --rm --device=nvidia.com/gpu=all $IMAGE pytest -v tests
+        run: docker run --rm --device=nvidia.com/gpu=all $IMAGE pytest -v -p no:cacheprovider tests
       - name: cleanup
         if: always()
         run: docker image rm -f $IMAGE || true
