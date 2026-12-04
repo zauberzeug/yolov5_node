@@ -232,21 +232,9 @@ class YoLov5TRT:
             return
 
         with self._active_cuda_context():
-            # 1) Free device buffers
+            # 1) Wait for pending work and destroy the execution contexts
             for slot in getattr(self, "inference_slots", []):
                 slot.stream.synchronize()
-                try:
-                    slot.device_preprocess_tmp.free()
-                except Exception:
-                    pass
-                try:
-                    slot.device_input.free()
-                except Exception:
-                    pass
-                try:
-                    slot.device_output.free()
-                except Exception:
-                    pass
                 try:
                     del slot.context
                 except Exception:
