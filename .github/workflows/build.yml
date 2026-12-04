@@ -22,6 +22,8 @@ jobs:
             cmake -DCMAKE_CUDA_FLAGS="--diag-suppress=997 -Xcompiler=-Wno-deprecated-declarations" \
                   -DCMAKE_CXX_FLAGS="-Wno-deprecated-declarations" .. &&
             make -j$(nproc)'
+      - name: test detector
+        run: docker run --rm --device=nvidia.com/gpu=all $IMAGE pytest -v -p no:cacheprovider tests
       - name: cleanup
         if: always()
         run: docker image rm -f $IMAGE || true

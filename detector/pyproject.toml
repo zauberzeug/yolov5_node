@@ -10,7 +10,6 @@ dependencies = [
     "async_generator",
     "aiofiles",
     "psutil",
-    "pillow",
     "multidict",
     "attrs",
     "yarl",
@@ -34,6 +33,8 @@ dev = [
     "pre-commit (>=4.3.0, <5.0.0)",
     "ruff (>=0.13.2, <1.0.0)",
     "autopep8 (>=2.3.2, <3.0.0)",
+    "pillow",
+    "pytest (>=8.0.0, <10.0.0)",
 ]
 
 types = []
@@ -89,6 +90,7 @@ ignore = [
 asyncio_mode = "auto"
 # NOTE: changing default location of pytest_cache because the uvicorn file watcher somehow triggered too many reloads
 cache_dir = "../.pytest_cache"
+pythonpath = ["."]
 testpaths = [
     "tests"
 ]
