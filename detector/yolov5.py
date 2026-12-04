@@ -21,143 +21,13 @@ from pycuda.compiler import SourceModule  # type: ignore # pylint: disable=impor
 
 LEN_ALL_RESULT = 38001
 LEN_ONE_RESULT = 38
-CHANNELS = 3
-
-_LETTERBOX_KERNEL_SRC = '''
-__global__ void letterbox(
-    const unsigned char *src, float *dst,
-    int src_h, int src_w, int dst_h, int dst_w,
-    int tx, int ty, int tw, int th)
-{
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= dst_w || y >= dst_h) return;
-
-    int plane = dst_h * dst_w;
-    int dst_offset = y * dst_w + x;
-
-    if (x < tx || x >= tx + tw || y < ty || y >= ty + th) {
-        float pad = 128.0f / 255.0f;
-        dst[dst_offset] = pad;
-        dst[plane + dst_offset] = pad;
-        dst[2 * plane + dst_offset] = pad;
-        return;
-    }
-
-    float scale_x = (float)src_w / (float)tw;
-    float scale_y = (float)src_h / (float)th;
-    // Follows Pillow's BILINEAR resize, which the detector used before: the triangle widens to the
-    // downscale ratio. Plain 2x2 bilinear would alias and change detections.
-    float support_x = fmaxf(1.0f, scale_x);
-    float support_y = fmaxf(1.0f, scale_y);
-    float inv_sup_x = 1.0f / support_x;
-    float inv_sup_y = 1.0f / support_y;
-
-    float cx = ((float)(x - tx) + 0.5f) * scale_x;
-    float cy = ((float)(y - ty) + 0.5f) * scale_y;
-
-    int x_min = max(0, (int)floorf(cx - support_x));
-    int x_max = min(src_w - 1, (int)ceilf(cx + support_x) - 1);
-    int y_min = max(0, (int)floorf(cy - support_y));
-    int y_max = min(src_h - 1, (int)ceilf(cy + support_y) - 1);
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float acc2 = 0.0f;
-    float w_sum = 0.0f;
-
-    for (int sy = y_min; sy <= y_max; ++sy) {
-        float dy = fabsf(((float)sy + 0.5f - cy) * inv_sup_y);
-        float wy = fmaxf(0.0f, 1.0f - dy);
-        if (wy <= 0.0f) continue;
-        int row_off = sy * src_w;
-        for (int sx = x_min; sx <= x_max; ++sx) {
-            float dx = fabsf(((float)sx + 0.5f - cx) * inv_sup_x);
-            float wx = fmaxf(0.0f, 1.0f - dx);
-            float w = wx * wy;
-            if (w <= 0.0f) continue;
-            int idx = (row_off + sx) * 3;
-            acc0 += w * (float)src[idx];
-            acc1 += w * (float)src[idx + 1];
-            acc2 += w * (float)src[idx + 2];
-            w_sum += w;
-        }
-    }
-
-    float inv = w_sum > 0.0f ? (1.0f / (w_sum * 255.0f)) : 0.0f;
-    dst[dst_offset] = acc0 * inv;
-    dst[plane + dst_offset] = acc1 * inv;
-    dst[2 * plane + dst_offset] = acc2 * inv;
-}
-'''
-
-
-def letterbox_rect(h: int, w: int, input_h: int, input_w: int) -> tuple[int, int, int, int]:
-    """Place an `h` x `w` image in the model input: scaled to fit, centred, as `(tx, ty, tw, th)`."""
-    r_w = input_w / w
-    r_h = input_h / h
-    if r_h > r_w:
-        th = max(1, int(r_w * h))
-        return 0, (input_h - th) // 2, input_w, th
-    tw = max(1, int(r_h * w))
-    return (input_w - tw) // 2, 0, tw, input_h
-
-
-class DeviceImageBuffer:
-    """Raw images on the GPU, in memory that grows to the largest image but never shrinks.
-
-    Freeing device memory synchronises the device, so reallocating on every change of resolution would stall the
-    other inference slots.
-    """
-
-    def __init__(self) -> None:
-        self._array: gpuarray.GPUArray | None = None
-
-    def upload(self, image: np.ndarray, stream: cuda.Stream) -> cuda.DeviceAllocation:
-        """Enqueue a copy of the C-contiguous `image` on `stream` and return where it lands."""
-        if self._array is None or self._array.nbytes < image.nbytes:
-            self._array = gpuarray.empty(image.nbytes, dtype=np.uint8)
-        cuda.memcpy_htod_async(self._array.gpudata, image, stream)
-        return self._array.gpudata
-
-
-class GpuLetterbox:
-    """Letterboxes HWC uint8 images into the model's input, a normalized NCHW float tensor.
-
-    Matches Pillow's BILINEAR resize and a padding of 128 to within about 1/255. Compiling and calling it need an
-    active CUDA context.
-    """
-
-    def __init__(self) -> None:
-        self._kernel = SourceModule(_LETTERBOX_KERNEL_SRC).get_function('letterbox')
-
-    def __call__(self, image: np.ndarray, buffer: DeviceImageBuffer, dst: gpuarray.GPUArray,
-                 stream: cuda.Stream) -> None:
-        """Letterbox `image` into `dst`, enqueued on `stream`; `buffer` holds the uploaded image."""
-        if image.dtype != np.uint8:
-            raise TypeError(f'expected a uint8 image, got {image.dtype}')
-        if image.shape[2:] != (CHANNELS,):
-            raise ValueError(f'expected an image of shape (h, w, {CHANNELS}), got {image.shape}')
-        assert dst.dtype == np.float32
-        image = np.ascontiguousarray(image)
-        h, w, _ = image.shape
-        input_h, input_w = dst.shape[-2:]
-        tx, ty, tw, th = letterbox_rect(h, w, input_h, input_w)
-        self._kernel(
-            buffer.upload(image, stream),
-            dst.gpudata,
-            np.int32(h), np.int32(w),
-            np.int32(input_h), np.int32(input_w),
-            np.int32(tx), np.int32(ty), np.int32(tw), np.int32(th),
-            block=(16, 16, 1), grid=((input_w + 15) // 16, (input_h + 15) // 16), stream=stream,
-        )
 
 
 @dataclass(slots=True, kw_only=True)
 class InferenceSlot:
     stream: cuda.Stream
     context: trt.tensorrt.IExecutionContext
-    device_image: DeviceImageBuffer
+    device_image: gpuarray.GPUArray | None
     device_inference_input: gpuarray.GPUArray
     device_inference_output: gpuarray.GPUArray
     host_output: np.ndarray
@@ -168,8 +38,6 @@ class BindingDescription:
     name: str
     shape: list[int]
     dtype: np.dtype
-
-
 
 
 class YoLov5TRT:
@@ -213,7 +81,7 @@ class YoLov5TRT:
         batch_size = self.input_binding.shape[0]
         assert batch_size == 1
 
-        self._letterbox = GpuLetterbox()
+        self._letterbox_kernel = compile_letterbox_kernel()
 
         self.inference_slots: list[InferenceSlot] = []
 
@@ -274,7 +142,7 @@ class YoLov5TRT:
         return InferenceSlot(
             stream=cuda.Stream(),
             context=self.engine.create_execution_context(),
-            device_image=DeviceImageBuffer(),
+            device_image=None,
             device_inference_input=device_inference_input,
             device_inference_output=device_inference_output,
             host_output=host_output,
@@ -282,7 +150,8 @@ class YoLov5TRT:
 
     def _preprocess_image(self, image_raw: np.ndarray, slot: InferenceSlot) -> None:
         """Letterbox the image into `slot.device_inference_input` as normalized NCHW float, enqueued on `slot.stream`."""
-        self._letterbox(image_raw, slot.device_image, slot.device_inference_input, slot.stream)
+        slot.device_image = letterbox(self._letterbox_kernel, image_raw, slot.device_image,
+                                      slot.device_inference_input, slot.stream)
 
     def _dispatch_gpu_inference(self, inference_slot: InferenceSlot):
         # Run inference.
@@ -409,7 +278,6 @@ class YoLov5TRT:
         return:
             y:          A boxes numpy, each row is a box [x1, y1, x2, y2]
         """
-        # `letterbox_rect` places the image in the model input; this undoes that placement.
         tx, ty, tw, th = letterbox_rect(origin_h, origin_w, self.input_h, self.input_w)
         y = np.zeros_like(x)
         y[:, 0] = (x[:, 0] - x[:, 2] / 2 - tx) * origin_w / tw
@@ -490,6 +358,119 @@ class YoLov5TRT:
                 class_boxes = class_boxes[~large_overlap]
         boxes = np.stack(keep_boxes, 0) if len(keep_boxes) else np.array([])
         return boxes
+
+
+def letterbox(kernel: cuda.Function, image: np.ndarray, device_image: gpuarray.GPUArray | None,
+              dst: gpuarray.GPUArray, stream: cuda.Stream) -> gpuarray.GPUArray:
+    """Letterbox the HWC uint8 `image` into `dst`, a normalized NCHW float tensor, enqueued on `stream`.
+
+    Matches Pillow's BILINEAR resize and a padding of 128 to within about 1/255. The raw image goes to
+    `device_image`, or to a larger buffer that is returned in its place; the returned buffer never shrinks.
+    """
+    if image.dtype != np.uint8:
+        raise TypeError(f'expected a uint8 image, got {image.dtype}')
+    if image.shape[2:] != (3,):
+        raise ValueError(f'expected an image of shape (h, w, 3), got {image.shape}')
+    image = np.ascontiguousarray(image)
+    if device_image is None or device_image.nbytes < image.nbytes:
+        device_image = gpuarray.empty(image.nbytes, dtype=np.uint8)
+    cuda.memcpy_htod_async(device_image.gpudata, image, stream)
+    h, w, _ = image.shape
+    input_h, input_w = dst.shape[-2:]
+    tx, ty, tw, th = letterbox_rect(h, w, input_h, input_w)
+    kernel(
+        device_image.gpudata,
+        dst.gpudata,
+        np.int32(h), np.int32(w),
+        np.int32(input_h), np.int32(input_w),
+        np.int32(tx), np.int32(ty), np.int32(tw), np.int32(th),
+        block=(16, 16, 1), grid=((input_w + 15) // 16, (input_h + 15) // 16), stream=stream,
+    )
+    return device_image
+
+
+def compile_letterbox_kernel() -> cuda.Function:
+    """Compile the kernel `letterbox` launches; needs an active CUDA context."""
+    return SourceModule(_LETTERBOX_KERNEL_SRC).get_function('letterbox')
+
+
+def letterbox_rect(h: int, w: int, input_h: int, input_w: int) -> tuple[int, int, int, int]:
+    """Place an `h` x `w` image in the model input: scaled to fit, centred, as `(tx, ty, tw, th)`."""
+    r_w = input_w / w
+    r_h = input_h / h
+    if r_h > r_w:
+        th = max(1, round(r_w * h))
+        return 0, (input_h - th) // 2, input_w, th
+    tw = max(1, round(r_h * w))
+    return (input_w - tw) // 2, 0, tw, input_h
+
+
+_LETTERBOX_KERNEL_SRC = '''
+__global__ void letterbox(
+    const unsigned char *src, float *dst,
+    int src_h, int src_w, int dst_h, int dst_w,
+    int tx, int ty, int tw, int th)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dst_w || y >= dst_h) return;
+
+    int plane = dst_h * dst_w;
+    int dst_offset = y * dst_w + x;
+
+    if (x < tx || x >= tx + tw || y < ty || y >= ty + th) {
+        float pad = 128.0f / 255.0f;
+        dst[dst_offset] = pad;
+        dst[plane + dst_offset] = pad;
+        dst[2 * plane + dst_offset] = pad;
+        return;
+    }
+
+    float scale_x = (float)src_w / (float)tw;
+    float scale_y = (float)src_h / (float)th;
+    // Pillow's BILINEAR: the filter widens with the downscale ratio.
+    float support_x = fmaxf(1.0f, scale_x);
+    float support_y = fmaxf(1.0f, scale_y);
+    float inv_sup_x = 1.0f / support_x;
+    float inv_sup_y = 1.0f / support_y;
+
+    float cx = ((float)(x - tx) + 0.5f) * scale_x;
+    float cy = ((float)(y - ty) + 0.5f) * scale_y;
+
+    int x_min = max(0, (int)floorf(cx - support_x));
+    int x_max = min(src_w - 1, (int)ceilf(cx + support_x) - 1);
+    int y_min = max(0, (int)floorf(cy - support_y));
+    int y_max = min(src_h - 1, (int)ceilf(cy + support_y) - 1);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float w_sum = 0.0f;
+
+    for (int sy = y_min; sy <= y_max; ++sy) {
+        float dy = fabsf(((float)sy + 0.5f - cy) * inv_sup_y);
+        float wy = fmaxf(0.0f, 1.0f - dy);
+        if (wy <= 0.0f) continue;
+        int row_off = sy * src_w;
+        for (int sx = x_min; sx <= x_max; ++sx) {
+            float dx = fabsf(((float)sx + 0.5f - cx) * inv_sup_x);
+            float wx = fmaxf(0.0f, 1.0f - dx);
+            float w = wx * wy;
+            if (w <= 0.0f) continue;
+            int idx = (row_off + sx) * 3;
+            acc0 += w * (float)src[idx];
+            acc1 += w * (float)src[idx + 1];
+            acc2 += w * (float)src[idx + 2];
+            w_sum += w;
+        }
+    }
+
+    float inv = w_sum > 0.0f ? (1.0f / (w_sum * 255.0f)) : 0.0f;
+    dst[dst_offset] = acc0 * inv;
+    dst[plane + dst_offset] = acc1 * inv;
+    dst[2 * plane + dst_offset] = acc2 * inv;
+}
+'''
 
 
 def _pack_detection_results(
