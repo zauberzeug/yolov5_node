@@ -10,7 +10,7 @@ MAX_BUILDER_OPTIMIZATION_LEVEL = 5
 parser = node_parser(description='Run the YOLOv5 detector node', conf_threshold=True)
 parser.add_argument('--weight-type', default='FP16', choices=['FP16', 'FP32', 'INT8'],
                     help='Inference weight type')
-parser.add_argument('--builder-optimization-level', type=int, default=4,
+parser.add_argument('--builder-optimization-level', type=int, default=3,
                     choices=range(MAX_BUILDER_OPTIMIZATION_LEVEL + 1),
                     help='TensorRT builder optimization level; higher levels search more kernel '
                          'tactics for potentially faster inference at the cost of longer engine builds')
